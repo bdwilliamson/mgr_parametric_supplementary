@@ -1,0 +1,267 @@
+---
+title: "Marginal generalized raking"
+author: "Brian Williamson"
+date: "`r Sys.Date()`"
+output: 
+  rmarkdown::html_vignette: 
+    keep_md: true
+vignette: >
+  %\VignetteIndexEntry{Introduction to MGR}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+bibliography: papers.bib
+---
+
+```{r setup, include=FALSE, echo = FALSE}
+source("../00_utils.R")
+```
+
+## Introduction
+
+Generalized raking (GR) was originally developed in the survey statistics literature to incorporate auxiliary information in estimation. Recently, it has been used in the biostatistical and epidemiological literature to estimate regression coefficients in parametric models in cases with missing data, including missing data by design (e.g., two-phase studies). In this literature, the GR estimator uses influence functions to calibrate initial inverse probability weights for estimation of regression coefficients. We propose _marginal_ GR (MGR), which is aimed towards estimating marginal parameters (e.g., the average treatment effect (ATE)). We generalize the influence function-based theory for GR to marginal estimands.
+
+In this vignette, we illustrate how to use the `survey` package to calibrate the weights for an estimator of the ATE using data inspired by a real study of the association between maternal weight gain during pregnancy and the risk of childhood obesity [@shepherd2023multiwave_long].
+
+## Data and scientific question
+
+Our dataset comes from the `optimall` package [@yang2025optimum]. In this hypothetical example, the study data are obtained from electronic health records. These are known to be error-prone and do not have all variables of interest. Ideally, manual chart review would be used to validate the error-prone variables and obtain the additional variables of interest that are missing. However, chart review is expensive and time-consuming, so the original study team determined that they could only afford to validate 750 of 10,335 mother-child pairs. As in the main paper, we will refer to the 10,335 pairs as the phase 1 data (and the error-prone variables as the phase 1 variables), and the 750 pairs with validated and complete variables as the phase 2 data. 
+
+Our scientific aim is to estimate the ATE of increasing maternal weight by greater than 10kg on childhood obesity.
+
+```{r data}
+library("dplyr")
+library("tidyr")
+# load the maternal weight dataset
+data(MatWgt_Sim, package = "optimall")
+head(MatWgt_Sim)
+```
+Maternal race, diabetes, and estimated maternal weight are inexpensive to collect and are thus available on all mother-child pairs. However, determining the true maternal weight requires validation. This example dataset contains the true weight change for all 10,335 mothers (`mat_weight_true`), which may or may not have a relationship with the other covariates. 
+
+For this example, we assume that we do not have access to the full dataset with `mat_weight_true` measured on all mothers. Instead, we only have `mat_weight_true` on a validation subsample, which for simplicity we assume is stratified based on the outcome of childhood obesity:
+```{r create-subsample}
+# create phase 1 data 
+phase1 <- subset(MatWgt_Sim, select = -mat_weight_true)
+# select cases and controls
+cases <- phase1 %>% 
+  filter(obesity == 1)
+controls <- phase1 %>% 
+  filter(obesity == 0)
+# create validation subsample
+set.seed(20261130)
+phase2_indicator_cases <- sample(1:nrow(cases), size = 750/2, replace = FALSE)
+phase2_indicator_controls <- sample(1:nrow(controls), size = 750/2, replace = FALSE)
+phase2 <- dplyr::bind_rows(
+  cases[phase2_indicator_cases, ],
+  controls[phase2_indicator_controls, ]
+)
+# create two-phase dataset
+data <- MatWgt_Sim %>% 
+  mutate(validated = as.numeric(id %in% phase2$id),
+         mat_weight_true = ifelse(validated == 1, mat_weight_true, NA),
+         race = factor(race, levels = c("White", "Asian", "Black", "Other")))
+# inspect
+head(data)
+sum(data$validated)
+```
+
+
+## Estimating the ATE of increasing maternal weight by greater than 18kg on childhood obesity
+
+First, we define the exposure variable of interest:
+```{r exposure}
+# on the two-phase sample
+data$greater30_est <- as.numeric(data$mat_weight_est > 18)
+data$greater30_true <- as.numeric(data$mat_weight_true > 18)
+# on the original dataset
+MatWgt_Sim$greater30_true <- as.numeric(MatWgt_Sim$mat_weight_true > 18)
+```
+
+### Estimating the missing-data model
+
+The first step is to estimate the probability of being included in the validation subsample. We include the outcome in this model due to the sampling design.
+
+```{r missing-data-model}
+# fit the regression model
+valid_fit <- glm("validated ~ race + diabetes + obesity + mat_weight_est + greater30_est",
+                 data = data, family = "binomial")
+prob_obs_init <- predict(valid_fit, type = "response")
+# summary of the initial IPCW weights
+summary(prob_obs_init)
+```
+
+### Estimating the treatment propensity model
+
+The second step is to estimate the treatment propensity model. We only need to do this for the two-phase sample, because we will use g-computation to estimate the ATE for the unvalidated and validated data.
+
+```{r tx-propensity}
+ps_true <- "greater30_true ~ race + diabetes"
+# using the phase 2 subsample
+ps_fit <- glm(ps_true, data = data, subset = (validated == 1), family = "binomial",
+              weights = prob_obs_init)
+ps_1 <- predict(ps_fit, type = "response")
+```
+
+### Estimating the outcome regression model
+
+The third step is to estimate the outcome regression model. We can do this in the whole cohort using the unvalidated data; using the validated data (for comparison); and using the phase 2 subsample.
+
+```{r outcome-model}
+outcome_model_true <- "obesity ~ greater30_true + race + diabetes"
+outcome_model_unvalidated <- "obesity ~ greater30_est + race + diabetes"
+# using the unvalidated data
+or_fit_unvalidated <- glm(outcome_model_unvalidated, data = data, family = "binomial")
+# using the validated data
+or_fit_validated <- glm(outcome_model_true, data = MatWgt_Sim, family = "binomial")
+# using the phase 2 data
+or_fit <- glm(outcome_model_true, data = data, subset = (validated == 1),
+              family = "binomial", weights = prob_obs_init)
+```
+
+### Calibrating the weights
+
+The final step, for the MGR estimator using the two-phase data only, is to calibrate the weights. This requires estimating the ideal-data influence functions, which we do using multiple imputation with 10 imputed datasets.
+```{r calibrate-weights, warning = FALSE, message=FALSE}
+# define complete-case dataset
+phase_1_formula <- "~ race + diabetes + greater30_est"
+strata_form <- "~ obesity"
+# set up some useful objects for later on
+or_plus_auxiliary <- data[, c("race", "diabetes", "obesity", "greater30_true")]
+data_cc <- or_plus_auxiliary %>% 
+  na.omit()
+fully_observed_cols <- (colSums(is.na(or_plus_auxiliary)) == 0)
+fully_observed_data <- or_plus_auxiliary[complete.cases(or_plus_auxiliary), fully_observed_cols]
+# get outcome regression predictions
+data1 <- data0 <- data_cc
+data1$greater30_true <- 1
+data0$greater30_true <- 0
+preds <- predict(or_fit, type = "response")
+preds_1 <- predict(or_fit, data = data1, type = "response")
+preds_0 <- predict(or_fit, data = data0, type = "response")
+# get initial estimates of the exposure-specific means
+mu1_init <- mean(preds_1)
+mu0_init <- mean(preds_0)
+# estimate the ideal-data IFs. Involves imputation.
+set.seed(202611301)
+all_eifs <- get_all_eifs(data = data, fully_observed_data = fully_observed_data, 
+                         Q = preds, Q_1 = preds_1, Q_0 = preds_0,
+                         g_1 = ps_1, g_0 = 1 - ps_1, delta = data$validated,
+                         prob_obs = prob_obs_init, type = "aipw",
+                         psi_1 = mu1_init, psi_0 = mu0_init, coefficient_of_interest = "greater30_true",
+                         missing_indicator = "validated", family = "binomial",
+                         outcome_name = "obesity", glm_fit = or_fit, 
+                         or_data = or_plus_auxiliary, fully_observed_cols = fully_observed_cols,
+                         outcome_formula = outcome_model_true, tx_formula = ps_true,
+                         phase_1_formula = phase_1_formula, use_imputation = TRUE, 
+                         use_meat = FALSE, n_imp = 10)
+# calibrate the weights, using survey
+library("survey")
+all_calibrated_weights <- get_all_calibrated_weights(
+  data = data, missing_indicator = "validated", ip_weights = 1 / prob_obs_init,
+  raking_variables = list("eif_1" = all_eifs$projection_1, 
+                          "eif_0" = all_eifs$projection_0,
+                          "eif_rd" = all_eifs$projection_rd),
+  rake_on_outcome = TRUE, conditional = FALSE, rake_on_exposure = FALSE,
+  rake_on_covars = FALSE, calibrate_separate = FALSE, rescale_miss = FALSE,
+  tx_type = "ipw", family = "binomial", outcome_name = "obesity",
+  errorprone_outcome_name = "obesity", exposure_name = "greater30_true", 
+  stratified = TRUE, strata_form = strata_form
+)
+final_prob_obs_1 <- 1 / all_calibrated_weights$tx_mean_1
+final_prob_obs_0 <- 1 / all_calibrated_weights$tx_mean_0
+```
+
+### ATE: unvalidated data
+We estimate the ATE in the unvalidated data using g-computation as follows:
+```{r est-ate-unvalidated}
+data1_unvalidated <- data0_unvalidated <- data
+data1_unvalidated$greater30_est <- 1
+data0_unvalidated$greater30_est <- 0
+exposure_mean_0_unvalidated <- mean(
+  predict(or_fit_unvalidated, newdata = data0_unvalidated, type = "response")
+)
+exposure_mean_1_unvalidated <- mean(
+  predict(or_fit_unvalidated, newdata = data1_unvalidated, type = "response")
+)
+ate_unvalidated <- exposure_mean_1_unvalidated - exposure_mean_0_unvalidated
+```
+
+### ATE: fully-validated data
+We estimate the ATE in the validated data as follows:
+```{r est-ate-validated}
+data1_validated <- data0_validated <- MatWgt_Sim
+data1_validated$greater30_true <- 1
+data0_validated$greater30_true <- 0
+exposure_mean_0_validated <- mean(
+  predict(or_fit_validated, newdata = data0_validated, type = "response")
+)
+exposure_mean_1_validated <- mean(
+  predict(or_fit_validated, newdata = data1_validated, type = "response")
+)
+ate_validated <- exposure_mean_1_validated - exposure_mean_0_validated
+```
+
+### ATE: partially-validated data
+We estimate the ATE in the partially-validated data as follows:
+```{r est-ate-twophase}
+# estimate the treatment-specific means, get SEs and CIs
+mu1 <- sum(
+  (1 / final_prob_obs_1) / mean(1 / final_prob_obs_1) * (
+    as.numeric(data_cc$greater30_true == 1) * (1 / ps_1) * (data_cc$obesity - preds) + preds_1
+  )
+) / sum(1 / final_prob_obs_1)
+mu0 <- sum(
+  (1 / final_prob_obs_0) / mean(1 / final_prob_obs_0) * (
+    as.numeric(data_cc$greater30_true == 0) * (1 / (1 - ps_1)) * (data_cc$obesity - preds) + preds_0
+  )
+) / sum(1 / final_prob_obs_0)
+ate_mgr <- mu1 - mu0
+# get standard errors using the efficient influence function
+final_ps_list <- get_propensity_score(data = data_cc[, c("greater30_true", "race", "diabetes")],
+                                      formula = ps_true, model = "parametric",
+                                      variable = "greater30_true", use_weights = TRUE,
+                                      weights = final_prob_obs_1)
+final_or_list <- get_outcome_regression(data = data_cc[, c("obesity", "greater30_true", "race", "diabetes")], 
+                                        formula = outcome_model_true, model = "parametric",
+                                        coefficient_of_interest = "greater30_true",
+                                        family = binomial(), use_weights = TRUE,
+                                        weights = final_prob_obs_1)
+prob_obs_long <- prob_obs_init
+prob_obs_long[data$validated == 1] <- final_prob_obs_1
+final_observed_if_mu_1 <- observed_data_eif(
+  delta = data$validated, prob_obs = prob_obs_long, full_eif = all_eifs$par_if_mu_1,
+  eif_projection = all_eifs$projection_1
+)
+final_observed_if_mu_0 <- observed_data_eif(
+  delta = data$validated, prob_obs = prob_obs_long, full_eif = all_eifs$par_if_mu_0,
+  eif_projection = all_eifs$projection_0
+)
+final_observed_if_ate <- observed_data_eif(
+  delta = data$validated, prob_obs = prob_obs_long, full_eif = all_eifs$par_if_rd,
+  eif_projection = all_eifs$projection_rd
+)
+se_mu_1 <- as.numeric(sqrt(crossprod(matrix(final_observed_if_mu_1))) / (nrow(data)))
+se_mu_0 <- as.numeric(sqrt(crossprod(matrix(final_observed_if_mu_0))) / (nrow(data)))
+ate_mgr_se <- as.numeric(sqrt(crossprod(matrix(final_observed_if_ate))) / (nrow(data)))
+# confidence interval
+ci_init <- as.numeric(ate_mgr + ate_mgr_se %o% qnorm(c(0.025, 0.975)))
+ate_mgr_ci <- sprintf("(%.3f, %.3f)", ci_init[1], ci_init[2])
+```
+
+### Results
+We present the results below:
+```{r results}
+tibble::tibble(
+  "Estimator" = c("Unvalidated", "Fully-validated", "MGR"),
+  "Estimate" = c(ate_unvalidated, ate_validated, ate_mgr),
+  "SE" = c(NA, NA, ate_mgr_se),
+  "95% CI" = c(NA, NA, ate_mgr_ci)
+)
+```
+
+## Appendix: helper functions
+
+We use the same helper functions as in the main manuscript simulations and data analysis. You can see these functions here.
+```{r appendix, code = xfun::read_utf8("../00_utils.R")}
+```
+
+## References
