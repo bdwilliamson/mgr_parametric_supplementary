@@ -16,6 +16,10 @@ This directory contains code to reproduce numerical experiments that describe th
 
 This directory contains code to reproduce the main data analysis, estimating the average treatment effect and relative risk of a person living with HIV (PWH) experiencing an AIDS-defining event or death within 5 years of treatment initiation, comparing PWH who initiated a combination antiretroviral therapy (ART) regimen containing a protease inhibitor (PI) against those who initiated a combination ART regiment that did not contain a PI. The data are not provided.
 
+## The `vignettes` directory
+
+This directory contains an RMarkdown file that will compile a vignette illustrating our method on a simulated dataset inspired by a real study of the association between maternal weight gain during pregnancy and the risk of childhood obesity. 
+
 ## Issues
 
 If you encounter any bugs or have any specific questions about the analysis, please [file an issue](https://github.com/bdwilliamson/mgr_parametric_supplementary/issues).
